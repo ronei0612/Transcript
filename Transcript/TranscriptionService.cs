@@ -43,6 +43,14 @@ public sealed class TranscriptionService : IDisposable
         _mode = mode;
     }
 
+    public static (GgmlType Type, QuantizationType Quant, string FileName, long MinExpectedBytes) GetModelMetadata(ModelOption option) =>
+        option switch
+        {
+            ModelOption.Base => (GgmlType.Base, QuantizationType.NoQuantization, "ggml-base.bin", 100L * 1024 * 1024),
+            ModelOption.LargeV3TurboQ5 => (GgmlType.LargeV3Turbo, QuantizationType.Q5_0, "ggml-large-v3-turbo-q5_0.bin", 450L * 1024 * 1024),
+            _ => (GgmlType.Small, QuantizationType.NoQuantization, "ggml-small.bin", 400L * 1024 * 1024)
+        };
+
     public static async Task<TranscriptionService> CreateAsync(
         ModelOption modelOption,
         LanguageMode languageMode,
@@ -50,38 +58,64 @@ public sealed class TranscriptionService : IDisposable
         IProgress<string>? statusProgress = null,
         CancellationToken ct = default)
     {
-        string modelsDir = Path.Combine(AppContext.BaseDirectory, "models");
+        string modelsDir = EnvironmentChecker.ModelsDirectory;
         Directory.CreateDirectory(modelsDir);
 
-        var (ggmlType, quant, fileName) = modelOption switch
-        {
-            ModelOption.Base => (GgmlType.Base, QuantizationType.NoQuantization, "ggml-base.bin"),
-            ModelOption.LargeV3TurboQ5 => (GgmlType.LargeV3Turbo, QuantizationType.Q5_0, "ggml-large-v3-turbo-q5_0.bin"),
-            _ => (GgmlType.Small, QuantizationType.NoQuantization, "ggml-small.bin")
-        };
-
+        var (ggmlType, quant, fileName, minBytes) = GetModelMetadata(modelOption);
         string modelPath = Path.Combine(modelsDir, fileName);
 
-        if (!File.Exists(modelPath))
+        if (File.Exists(modelPath))
+        {
+            long size = new FileInfo(modelPath).Length;
+            if (size < minBytes)
+            {
+                string msg = $"O arquivo '{fileName}' parece incompleto/corrompido ({size / (1024.0 * 1024.0):F1} MB). Apague-o e tente novamente.";
+                AppLogger.Error("Model", msg);
+                throw new InvalidDataException(msg);
+            }
+            AppLogger.Info("Model", $"Usando modelo local: {modelPath} ({size / (1024.0 * 1024.0):F1} MB)");
+        }
+        else
         {
             statusProgress?.Report($"Baixando modelo {fileName}... (só na primeira vez)");
+            AppLogger.Info("Model", $"Modelo não encontrado em disco. Iniciando download: {fileName} ({ggmlType}, {quant})");
             string tempPath = modelPath + ".downloading";
 
-            await using (var source = await WhisperGgmlDownloader.Default.GetGgmlModelAsync(ggmlType, quant, ct))
-            await using (var dest = File.Create(tempPath))
+            try
             {
-                await source.CopyToAsync(dest, ct);
-            }
+                await using (var source = await WhisperGgmlDownloader.Default.GetGgmlModelAsync(ggmlType, quant, ct))
+                await using (var dest = File.Create(tempPath))
+                {
+                    await source.CopyToAsync(dest, ct);
+                }
 
-            File.Move(tempPath, modelPath, overwrite: true);
+                File.Move(tempPath, modelPath, overwrite: true);
+                AppLogger.Info("Model", $"Download concluído: {modelPath} ({new FileInfo(modelPath).Length / (1024.0 * 1024.0):F1} MB)");
+            }
+            catch (Exception ex)
+            {
+                try { if (File.Exists(tempPath)) File.Delete(tempPath); } catch { /* ignore */ }
+                AppLogger.Error("Model", $"Falha ao baixar o modelo {fileName}.", ex);
+                throw;
+            }
         }
 
         statusProgress?.Report($"Carregando {fileName} na CPU...");
-
-        // Deixa 2 núcleos livres para o Meet/Teams/Zoom não engasgar
         int threads = Math.Max(2, Environment.ProcessorCount - 2);
+        var loadSw = Stopwatch.StartNew();
 
-        var factory = WhisperFactory.FromPath(modelPath, new WhisperFactoryOptions { UseGpu = false });
+        AppLogger.Info("Whisper", $"Carregando {fileName} (UseGpu=false, Threads={threads}, ModoIdioma={languageMode}, Prompt={(string.IsNullOrWhiteSpace(vocabularyPrompt) ? "não" : "sim")})");
+
+        WhisperFactory factory;
+        try
+        {
+            factory = WhisperFactory.FromPath(modelPath, new WhisperFactoryOptions { UseGpu = false });
+        }
+        catch (Exception ex)
+        {
+            AppLogger.Error("Whisper", "Erro ao carregar runtime nativo ou modelo Whisper.", ex);
+            throw;
+        }
 
         WhisperProcessor BuildProcessor(string lang)
         {
@@ -97,13 +131,16 @@ public sealed class TranscriptionService : IDisposable
 
         var ptProc = BuildProcessor("pt");
         var enProc = BuildProcessor("en");
+        loadSw.Stop();
 
+        AppLogger.Info("Whisper", $"Modelo carregado com sucesso em {loadSw.ElapsedMilliseconds}ms.");
         return new TranscriptionService(factory, ptProc, enProc, languageMode);
     }
 
     public async Task<TranscriptionResult?> TranscribeAsync(float[] samples, CancellationToken ct)
     {
         var sw = Stopwatch.StartNew();
+        double audioSec = samples.Length / (double)AudioChunker.TargetSampleRate;
 
         string lang = _mode switch
         {
@@ -123,16 +160,26 @@ public sealed class TranscriptionService : IDisposable
         }
 
         sw.Stop();
-        if (parts.Count == 0)
-            return null;
+        double rtf = sw.ElapsedMilliseconds / (audioSec * 1000.0);
 
-        double audioSec = samples.Length / (double)AudioChunker.TargetSampleRate;
-        return new TranscriptionResult(string.Join(" ", parts), lang.ToUpperInvariant(), audioSec, sw.ElapsedMilliseconds);
+        if (parts.Count == 0)
+        {
+            AppLogger.Debug("Whisper", $"Sem texto aproveitável | {lang.ToUpperInvariant()} | {audioSec:F1}s -> {sw.ElapsedMilliseconds}ms (RTF {rtf:F2}x)");
+            return null;
+        }
+
+        string text = string.Join(" ", parts);
+        int wordCount = text.Split(' ', StringSplitOptions.RemoveEmptyEntries).Length;
+
+        // Privacidade: loga apenas metadados, não o conteúdo transcrito da reunião
+        AppLogger.Info("Whisper",
+            $"OK | {lang.ToUpperInvariant()} | {audioSec:F1}s -> {sw.ElapsedMilliseconds}ms (RTF {rtf:F2}x) | {wordCount} palavras");
+
+        return new TranscriptionResult(text, lang.ToUpperInvariant(), audioSec, sw.ElapsedMilliseconds);
     }
 
     private static bool IsNoiseArtifact(string text)
     {
-        // Filtra marcações comuns do Whisper em trechos de pausa/ruído
         if (text.StartsWith('[') && text.EndsWith(']')) return true;
         if (text.StartsWith('(') && text.EndsWith(')')) return true;
         return text is "." or "..." or "♪" or "🎵";
@@ -143,5 +190,6 @@ public sealed class TranscriptionService : IDisposable
         _ptProcessor.Dispose();
         _enProcessor.Dispose();
         _factory.Dispose();
+        AppLogger.Info("Whisper", "Recursos do Whisper liberados.");
     }
 }

@@ -1,4 +1,5 @@
-﻿using NAudio.Wave;
+﻿using NAudio.CoreAudioApi;
+using NAudio.Wave;
 using System.Runtime.InteropServices;
 using System.Threading.Channels;
 
@@ -43,7 +44,7 @@ public sealed class AudioChunker : IDisposable
         _silenceToFlush = TimeSpan.FromSeconds(silenceSeconds);
         _maxSamples = (int)(TargetSampleRate * maxChunkSeconds);
         _minSamples = (int)(TargetSampleRate * minChunkSeconds);
-        _preRollSamples = (int)(TargetSampleRate * 0.30); // 300ms antes da fala
+        _preRollSamples = (int)(TargetSampleRate * 0.30);
     }
 
     public void Start()
@@ -68,96 +69,132 @@ public sealed class AudioChunker : IDisposable
             _resampleCount = 0;
         }
 
+        string deviceName = "Desconhecido";
+        try
+        {
+            using var enumerator = new MMDeviceEnumerator();
+            using var device = enumerator.GetDefaultAudioEndpoint(DataFlow.Render, Role.Multimedia);
+            deviceName = device.FriendlyName;
+        }
+        catch (Exception ex)
+        {
+            AppLogger.Warn("Audio", $"Não foi possível consultar o nome do dispositivo padrão: {ex.Message}");
+        }
+
         _capture = new WasapiLoopbackCapture();
+        var fmt = _capture.WaveFormat;
+        AppLogger.Info("Audio",
+            $"Iniciando loopback: '{deviceName}' | Formato: {fmt.SampleRate} Hz, {fmt.Channels} ch, {fmt.BitsPerSample}-bit ({fmt.Encoding})");
+
         _capture.DataAvailable += OnDataAvailable;
+        _capture.RecordingStopped += OnRecordingStopped;
         _capture.StartRecording();
 
-        // Necessário porque o WasapiLoopbackCapture pode parar de disparar eventos em silêncio absoluto.
         _silenceTimer = new System.Threading.Timer(CheckSilenceFlush, null, 100, 100);
+    }
+
+    private void OnRecordingStopped(object? sender, StoppedEventArgs e)
+    {
+        if (e.Exception is not null)
+            AppLogger.Error("Audio", "Captura WASAPI interrompida por erro.", e.Exception);
+        else
+            AppLogger.Info("Audio", "Captura WASAPI encerrada normalmente.");
     }
 
     private void OnDataAvailable(object? sender, WaveInEventArgs e)
     {
-        if (e.BytesRecorded <= 0 || _capture is null)
-            return;
-
-        var fmt = _capture.WaveFormat;
-        var resampled = ConvertToMono16k(e.Buffer.AsSpan(0, e.BytesRecorded), fmt);
-        if (resampled.Length == 0)
-            return;
-
-        float rms = CalculateRms(resampled);
-        LevelChanged?.Invoke(Math.Min(1f, rms * 8f));
-
-        long nowTicks = DateTime.UtcNow.Ticks;
-        float[]? toEmit = null;
-
-        lock (_lock)
+        try
         {
-            bool isVoice = rms >= _rmsThreshold;
+            if (e.BytesRecorded <= 0 || _capture is null)
+                return;
 
-            if (isVoice)
+            var fmt = _capture.WaveFormat;
+            var resampled = ConvertToMono16k(e.Buffer.AsSpan(0, e.BytesRecorded), fmt);
+            if (resampled.Length == 0)
+                return;
+
+            float rms = CalculateRms(resampled);
+            LevelChanged?.Invoke(Math.Min(1f, rms * 8f));
+
+            long nowTicks = DateTime.UtcNow.Ticks;
+            float[]? toEmit = null;
+
+            lock (_lock)
             {
-                if (!_inSpeech)
+                bool isVoice = rms >= _rmsThreshold;
+
+                if (isVoice)
                 {
-                    _inSpeech = true;
-                    // Inclui os últimos 300ms para não cortar o começo da palavra
-                    _utterance.AddRange(_preRoll);
-                    _preRoll.Clear();
+                    if (!_inSpeech)
+                    {
+                        _inSpeech = true;
+                        _utterance.AddRange(_preRoll);
+                        _preRoll.Clear();
+                    }
+                    _lastSpeechTicks = nowTicks;
                 }
-                _lastSpeechTicks = nowTicks;
+
+                if (_inSpeech)
+                {
+                    _utterance.AddRange(resampled);
+
+                    bool silenceExceeded = !isVoice &&
+                        (nowTicks - _lastSpeechTicks) >= _silenceToFlush.Ticks;
+                    bool maxExceeded = _utterance.Count >= _maxSamples;
+
+                    if (silenceExceeded || maxExceeded)
+                    {
+                        toEmit = ExtractUtteranceLocked(maxExceeded ? "limite-maximo" : "pausa");
+                        _inSpeech = maxExceeded && isVoice;
+                        if (_inSpeech) _lastSpeechTicks = nowTicks;
+                    }
+                }
+                else
+                {
+                    foreach (var s in resampled)
+                    {
+                        _preRoll.Enqueue(s);
+                        if (_preRoll.Count > _preRollSamples)
+                            _preRoll.Dequeue();
+                    }
+                }
             }
 
-            if (_inSpeech)
-            {
-                _utterance.AddRange(resampled);
-
-                bool silenceExceeded = !isVoice &&
-                    (nowTicks - _lastSpeechTicks) >= _silenceToFlush.Ticks;
-                bool maxExceeded = _utterance.Count >= _maxSamples;
-
-                if (silenceExceeded || maxExceeded)
-                {
-                    toEmit = ExtractUtteranceLocked();
-                    // Se cortou por tempo máximo durante fala contínua, mantém _inSpeech = true
-                    _inSpeech = maxExceeded && isVoice;
-                    if (_inSpeech) _lastSpeechTicks = nowTicks;
-                }
-            }
-            else
-            {
-                foreach (var s in resampled)
-                {
-                    _preRoll.Enqueue(s);
-                    if (_preRoll.Count > _preRollSamples)
-                        _preRoll.Dequeue();
-                }
-            }
+            if (toEmit is not null)
+                _channel?.Writer.TryWrite(toEmit);
         }
-
-        if (toEmit is not null)
-            _channel?.Writer.TryWrite(toEmit);
+        catch (Exception ex)
+        {
+            AppLogger.Error("Audio", "Erro ao processar buffer de áudio.", ex);
+        }
     }
 
     private void CheckSilenceFlush(object? state)
     {
-        float[]? toEmit = null;
-        long nowTicks = DateTime.UtcNow.Ticks;
-
-        lock (_lock)
+        try
         {
-            if (_inSpeech && (nowTicks - _lastSpeechTicks) >= _silenceToFlush.Ticks)
-            {
-                toEmit = ExtractUtteranceLocked();
-                _inSpeech = false;
-            }
-        }
+            float[]? toEmit = null;
+            long nowTicks = DateTime.UtcNow.Ticks;
 
-        if (toEmit is not null)
-            _channel?.Writer.TryWrite(toEmit);
+            lock (_lock)
+            {
+                if (_inSpeech && (nowTicks - _lastSpeechTicks) >= _silenceToFlush.Ticks)
+                {
+                    toEmit = ExtractUtteranceLocked("timeout-silencio");
+                    _inSpeech = false;
+                }
+            }
+
+            if (toEmit is not null)
+                _channel?.Writer.TryWrite(toEmit);
+        }
+        catch (Exception ex)
+        {
+            AppLogger.Error("Audio", "Erro no timer de silêncio.", ex);
+        }
     }
 
-    private float[]? ExtractUtteranceLocked()
+    private float[]? ExtractUtteranceLocked(string reason)
     {
         if (_utterance.Count < _minSamples)
         {
@@ -167,6 +204,7 @@ public sealed class AudioChunker : IDisposable
 
         var result = _utterance.ToArray();
         _utterance.Clear();
+        AppLogger.Debug("Audio", $"Bloco enviado ({reason}): {result.Length / (double)TargetSampleRate:F2}s");
         return result;
     }
 
@@ -242,7 +280,8 @@ public sealed class AudioChunker : IDisposable
         if (_capture is not null)
         {
             _capture.DataAvailable -= OnDataAvailable;
-            try { _capture.StopRecording(); } catch { /* ignore */ }
+            _capture.RecordingStopped -= OnRecordingStopped;
+            try { _capture.StopRecording(); } catch (Exception ex) { AppLogger.Warn("Audio", $"Erro ao parar captura: {ex.Message}"); }
             _capture.Dispose();
             _capture = null;
         }

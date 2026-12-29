@@ -1,5 +1,4 @@
 using System.Text;
-using Transcript;
 
 namespace Transcript;
 
@@ -11,6 +10,8 @@ public partial class MainForm : Form
     private readonly Button _btnToggle = new() { Text = "Iniciar", Width = 85, Height = 30 };
     private readonly Button _btnClear = new() { Text = "Limpar", Width = 70, Height = 30 };
     private readonly Button _btnSave = new() { Text = "Salvar TXT", Width = 85, Height = 30 };
+    private readonly Button _btnDiag = new() { Text = "Diagnóstico", Width = 92, Height = 24, Dock = DockStyle.Right };
+    private readonly Button _btnLogs = new() { Text = "Logs", Width = 62, Height = 24, Dock = DockStyle.Right };
     private readonly CheckBox _chkTopMost = new() { Text = "Sempre no topo", Checked = true, AutoSize = true, ForeColor = Color.Gainsboro };
     private readonly TrackBar _trkOpacity = new() { Minimum = 60, Maximum = 100, Value = 95, Width = 80, TickStyle = TickStyle.None };
     private readonly ProgressBar _vuMeter = new() { Minimum = 0, Maximum = 100, Height = 6, Dock = DockStyle.Bottom };
@@ -29,7 +30,7 @@ public partial class MainForm : Form
         Dock = DockStyle.Fill,
         TextAlign = ContentAlignment.MiddleLeft,
         ForeColor = Color.FromArgb(165, 175, 190),
-        Text = "Pronto. Escolha o modelo e clique em Iniciar."
+        Text = "Pronto."
     };
 
     private AudioChunker? _chunker;
@@ -41,10 +42,10 @@ public partial class MainForm : Form
 
     public MainForm()
     {
-        Text = "Legenda ao Vivo — Entrevista (100% Local)";
-        Width = 920;
-        Height = 320;
-        MinimumSize = new Size(640, 220);
+        Text = "Legenda ao Vivo — 100% Local";
+        Width = 940;
+        Height = 330;
+        MinimumSize = new Size(700, 230);
         StartPosition = FormStartPosition.CenterScreen;
         TopMost = true;
         Opacity = 0.95;
@@ -67,6 +68,8 @@ public partial class MainForm : Form
         StyleButton(_btnToggle, Color.FromArgb(34, 139, 87));
         StyleButton(_btnClear, Color.FromArgb(62, 68, 81));
         StyleButton(_btnSave, Color.FromArgb(62, 68, 81));
+        StyleButton(_btnDiag, Color.FromArgb(52, 58, 70));
+        StyleButton(_btnLogs, Color.FromArgb(52, 58, 70));
 
         _txtPrompt.BackColor = Color.FromArgb(40, 44, 52);
         _txtPrompt.ForeColor = Color.WhiteSmoke;
@@ -107,14 +110,27 @@ public partial class MainForm : Form
         };
         captionContainer.Controls.Add(_rtbCaptions);
 
+        var statusRightButtons = new Panel
+        {
+            Dock = DockStyle.Right,
+            Width = 162,
+            Padding = new Padding(0, 3, 0, 3),
+            BackColor = Color.FromArgb(26, 29, 35)
+        };
+        var spacer = new Panel { Dock = DockStyle.Right, Width = 6 };
+        statusRightButtons.Controls.Add(_btnLogs);
+        statusRightButtons.Controls.Add(spacer);
+        statusRightButtons.Controls.Add(_btnDiag);
+
         var statusPanel = new Panel
         {
             Dock = DockStyle.Bottom,
-            Height = 32,
+            Height = 36,
             Padding = new Padding(10, 0, 10, 2),
             BackColor = Color.FromArgb(26, 29, 35)
         };
         statusPanel.Controls.Add(_lblStatus);
+        statusPanel.Controls.Add(statusRightButtons);
         statusPanel.Controls.Add(_vuMeter);
 
         Controls.Add(captionContainer);
@@ -135,46 +151,113 @@ public partial class MainForm : Form
 
     private void WireEvents()
     {
+        Shown += (_, _) => RunStartupCheck();
         _btnToggle.Click += async (_, _) => await ToggleAsync();
         _btnClear.Click += (_, _) =>
         {
             _rtbCaptions.Clear();
             _history.Clear();
+            AppLogger.Info("UI", "Histórico de legendas limpo pelo usuário.");
         };
         _btnSave.Click += (_, _) => SaveHistory();
+        _btnDiag.Click += (_, _) => ShowDiagnosticsDialog();
+        _btnLogs.Click += (_, _) => OpenLogs();
         _chkTopMost.CheckedChanged += (_, _) => TopMost = _chkTopMost.Checked;
         _trkOpacity.Scroll += (_, _) => Opacity = _trkOpacity.Value / 100.0;
         FormClosing += (_, _) => StopCapture();
+    }
+
+    private ModelOption SelectedModel => _cboModel.SelectedIndex switch
+    {
+        1 => ModelOption.Base,
+        2 => ModelOption.LargeV3TurboQ5,
+        _ => ModelOption.Small
+    };
+
+    private LanguageMode SelectedLanguage => _cboLang.SelectedIndex switch
+    {
+        1 => LanguageMode.Portuguese,
+        2 => LanguageMode.English,
+        _ => LanguageMode.AutoPtEn
+    };
+
+    private void RunStartupCheck()
+    {
+        var report = EnvironmentChecker.RunChecks(SelectedModel, checkNetworkIfModelMissing: false);
+
+        if (report.HasErrors)
+            SetStatus("Atenção: há erros no ambiente. Clique em Diagnóstico.");
+        else if (report.HasWarnings)
+            SetStatus("Pronto (com avisos). Clique em Diagnóstico para ver detalhes.");
+        else
+            SetStatus("Ambiente OK! Clique em Iniciar.");
+    }
+
+    private void ShowDiagnosticsDialog()
+    {
+        Cursor = Cursors.WaitCursor;
+        try
+        {
+            var report = EnvironmentChecker.RunChecks(SelectedModel, checkNetworkIfModelMissing: true);
+            var icon = report.HasErrors ? MessageBoxIcon.Error
+                : report.HasWarnings ? MessageBoxIcon.Warning
+                : MessageBoxIcon.Information;
+
+            MessageBox.Show(
+                this,
+                $"{report.ToFormattedText()}\n\nArquivo de log:\n{AppLogger.CurrentLogFile}",
+                "Diagnóstico do Ambiente",
+                MessageBoxButtons.OK,
+                icon);
+        }
+        finally
+        {
+            Cursor = Cursors.Default;
+        }
+    }
+
+    private void OpenLogs()
+    {
+        try
+        {
+            AppLogger.OpenCurrentLogOrFolder();
+        }
+        catch (Exception ex)
+        {
+            MessageBox.Show(this, $"Não foi possível abrir os logs: {ex.Message}", "Logs", MessageBoxButtons.OK, MessageBoxIcon.Error);
+        }
     }
 
     private async Task ToggleAsync()
     {
         if (_isRunning)
         {
+            AppLogger.Info("UI", "Parada solicitada pelo usuário.");
             StopCapture();
             SetStatus("Parado.");
+            return;
+        }
+
+        var modelOption = SelectedModel;
+        var langMode = SelectedLanguage;
+        string prompt = _txtPrompt.Text;
+
+        var preflight = EnvironmentChecker.RunChecks(modelOption, checkNetworkIfModelMissing: false);
+        if (preflight.HasErrors)
+        {
+            MessageBox.Show(
+                this,
+                $"Foram encontrados problemas que impedem iniciar:\n\n{preflight.ToFormattedText()}\n\nVeja também: {AppLogger.CurrentLogFile}",
+                "Verificação de recursos",
+                MessageBoxButtons.OK,
+                MessageBoxIcon.Error);
+            SetStatus("Falha na verificação de recursos. Clique em Diagnóstico.");
             return;
         }
 
         SetControlsEnabled(false);
         _btnToggle.Enabled = false;
         _cts = new CancellationTokenSource();
-
-        var modelOption = _cboModel.SelectedIndex switch
-        {
-            1 => ModelOption.Base,
-            2 => ModelOption.LargeV3TurboQ5,
-            _ => ModelOption.Small
-        };
-
-        var langMode = _cboLang.SelectedIndex switch
-        {
-            1 => LanguageMode.Portuguese,
-            2 => LanguageMode.English,
-            _ => LanguageMode.AutoPtEn
-        };
-
-        string prompt = _txtPrompt.Text;
 
         try
         {
@@ -188,7 +271,10 @@ public partial class MainForm : Form
             _chunker.LevelChanged += level =>
             {
                 if (!IsDisposed && IsHandleCreated)
-                    BeginInvoke(() => _vuMeter.Value = (int)(level * 100));
+                {
+                    try { BeginInvoke(() => _vuMeter.Value = (int)(level * 100)); }
+                    catch { /* janela fechando */ }
+                }
             };
             _chunker.Start();
 
@@ -207,8 +293,14 @@ public partial class MainForm : Form
         }
         catch (Exception ex)
         {
+            AppLogger.Error("UI", "Erro ao iniciar captura/transcrição.", ex);
             StopCapture();
-            MessageBox.Show(this, ex.Message, "Erro ao iniciar", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            MessageBox.Show(
+                this,
+                $"{ex.Message}\n\nDetalhes salvos em:\n{AppLogger.CurrentLogFile}",
+                "Erro ao iniciar",
+                MessageBoxButtons.OK,
+                MessageBoxIcon.Error);
             SetStatus($"Erro: {ex.Message}");
         }
     }
@@ -236,8 +328,9 @@ public partial class MainForm : Form
         catch (OperationCanceledException) { }
         catch (Exception ex)
         {
+            AppLogger.Error("Worker", "Erro no loop de transcrição.", ex);
             if (!IsDisposed && IsHandleCreated)
-                BeginInvoke(() => _lblStatus.Text = $"Erro na transcrição: {ex.Message}");
+                BeginInvoke(() => _lblStatus.Text = $"Erro na transcrição (veja Logs): {ex.Message}");
         }
     }
 
@@ -308,10 +401,13 @@ public partial class MainForm : Form
         using var dlg = new SaveFileDialog
         {
             Filter = "Texto (*.txt)|*.txt",
-            FileName = $"entrevista-{DateTime.Now:yyyy-MM-dd-HHmm}.txt"
+            FileName = $"transcricao-{DateTime.Now:yyyy-MM-dd-HHmm}.txt"
         };
 
         if (dlg.ShowDialog(this) == DialogResult.OK)
+        {
             File.WriteAllText(dlg.FileName, _history.ToString(), Encoding.UTF8);
+            AppLogger.Info("UI", $"Transcrição exportada para: {dlg.FileName}");
+        }
     }
 }
