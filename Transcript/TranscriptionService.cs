@@ -30,6 +30,8 @@ public sealed class TranscriptionService : IDisposable
     private readonly WhisperProcessor _ptProcessor;
     private readonly WhisperProcessor _enProcessor;
     private readonly LanguageMode _mode;
+    private readonly SemaphoreSlim _nativeLock = new(1, 1);
+    private volatile bool _disposed;
 
     private TranscriptionService(
         WhisperFactory factory,
@@ -139,43 +141,76 @@ public sealed class TranscriptionService : IDisposable
 
     public async Task<TranscriptionResult?> TranscribeAsync(float[] samples, CancellationToken ct)
     {
-        var sw = Stopwatch.StartNew();
-        double audioSec = samples.Length / (double)AudioChunker.TargetSampleRate;
-
-        string lang = _mode switch
-        {
-            LanguageMode.Portuguese => "pt",
-            LanguageMode.English => "en",
-            _ => _ptProcessor.DetectLanguageWithProbability(samples, "pt", "en").language ?? "en"
-        };
-
-        var processor = lang == "pt" ? _ptProcessor : _enProcessor;
-
-        var parts = new List<string>();
-        await foreach (var segment in processor.ProcessAsync(samples, ct))
-        {
-            string t = segment.Text.Trim();
-            if (!string.IsNullOrWhiteSpace(t) && !IsNoiseArtifact(t))
-                parts.Add(t);
-        }
-
-        sw.Stop();
-        double rtf = sw.ElapsedMilliseconds / (audioSec * 1000.0);
-
-        if (parts.Count == 0)
-        {
-            AppLogger.Debug("Whisper", $"Sem texto aproveitável | {lang.ToUpperInvariant()} | {audioSec:F1}s -> {sw.ElapsedMilliseconds}ms (RTF {rtf:F2}x)");
+        if (_disposed || ct.IsCancellationRequested)
             return null;
+
+        await _nativeLock.WaitAsync(ct);
+        try
+        {
+            if (_disposed || ct.IsCancellationRequested)
+                return null;
+
+            var totalSw = Stopwatch.StartNew();
+            double audioSec = samples.Length / (double)AudioChunker.TargetSampleRate;
+
+            string lang;
+            if (_mode == LanguageMode.Portuguese)
+            {
+                lang = "pt";
+            }
+            else if (_mode == LanguageMode.English)
+            {
+                lang = "en";
+            }
+            else
+            {
+                AppLogger.Debug("Whisper", $"Detectando idioma (PT/EN) para {audioSec:F2}s...");
+                var detectSw = Stopwatch.StartNew();
+                var (detected, prob) = _ptProcessor.DetectLanguageWithProbability(samples, "pt", "en");
+                detectSw.Stop();
+                lang = string.IsNullOrWhiteSpace(detected) ? "en" : detected;
+                AppLogger.Debug("Whisper", $"Idioma detectado: {lang.ToUpperInvariant()} ({prob:P0}) em {detectSw.ElapsedMilliseconds}ms");
+            }
+
+            if (_disposed || ct.IsCancellationRequested)
+                return null;
+
+            AppLogger.Debug("Whisper", $"Iniciando transcrição ({lang.ToUpperInvariant()}) de {audioSec:F2}s...");
+            var procSw = Stopwatch.StartNew();
+            var processor = lang == "pt" ? _ptProcessor : _enProcessor;
+
+            var parts = new List<string>();
+            await foreach (var segment in processor.ProcessAsync(samples, ct))
+            {
+                string t = segment.Text.Trim();
+                if (!string.IsNullOrWhiteSpace(t) && !IsNoiseArtifact(t))
+                    parts.Add(t);
+            }
+
+            procSw.Stop();
+            totalSw.Stop();
+
+            double rtf = totalSw.ElapsedMilliseconds / (audioSec * 1000.0);
+
+            if (parts.Count == 0)
+            {
+                AppLogger.Info("Whisper",
+                    $"Sem texto aproveitável | {lang.ToUpperInvariant()} | {audioSec:F1}s -> proc {procSw.ElapsedMilliseconds}ms / total {totalSw.ElapsedMilliseconds}ms (RTF {rtf:F2}x)");
+                return null;
+            }
+
+            string text = string.Join(" ", parts);
+            int wordCount = text.Split(' ', StringSplitOptions.RemoveEmptyEntries).Length;
+
+            AppLogger.Info("Whisper",
+                $"OK | {lang.ToUpperInvariant()} | {audioSec:F1}s -> proc {procSw.ElapsedMilliseconds}ms / total {totalSw.ElapsedMilliseconds}ms (RTF {rtf:F2}x) | {wordCount} palavras");
+
+            return new TranscriptionResult(text, lang.ToUpperInvariant(), audioSec, totalSw.ElapsedMilliseconds);
         }
-
-        string text = string.Join(" ", parts);
-        int wordCount = text.Split(' ', StringSplitOptions.RemoveEmptyEntries).Length;
-
-        // Privacidade: loga apenas metadados, não o conteúdo transcrito da reunião
-        AppLogger.Info("Whisper",
-            $"OK | {lang.ToUpperInvariant()} | {audioSec:F1}s -> {sw.ElapsedMilliseconds}ms (RTF {rtf:F2}x) | {wordCount} palavras");
-
-        return new TranscriptionResult(text, lang.ToUpperInvariant(), audioSec, sw.ElapsedMilliseconds);
+        finally
+        {
+            _nativeLock.Release();
+        }
     }
 
     private static bool IsNoiseArtifact(string text)
@@ -187,9 +222,20 @@ public sealed class TranscriptionService : IDisposable
 
     public void Dispose()
     {
-        _ptProcessor.Dispose();
-        _enProcessor.Dispose();
-        _factory.Dispose();
-        AppLogger.Info("Whisper", "Recursos do Whisper liberados.");
+        _nativeLock.Wait();
+        try
+        {
+            if (_disposed) return;
+            _disposed = true;
+
+            _ptProcessor.Dispose();
+            _enProcessor.Dispose();
+            _factory.Dispose();
+            AppLogger.Info("Whisper", "Recursos do Whisper liberados com segurança.");
+        }
+        finally
+        {
+            _nativeLock.Release();
+        }
     }
 }

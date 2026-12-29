@@ -39,6 +39,8 @@ public partial class MainForm : Form
     private Task? _workerTask;
     private readonly StringBuilder _history = new();
     private bool _isRunning;
+    private bool _isStopping;
+    private bool _closeAfterStop;
 
     public MainForm()
     {
@@ -164,7 +166,26 @@ public partial class MainForm : Form
         _btnLogs.Click += (_, _) => OpenLogs();
         _chkTopMost.CheckedChanged += (_, _) => TopMost = _chkTopMost.Checked;
         _trkOpacity.Scroll += (_, _) => Opacity = _trkOpacity.Value / 100.0;
-        FormClosing += (_, _) => StopCapture();
+        FormClosing += OnFormClosing;
+    }
+
+    private void OnFormClosing(object? sender, FormClosingEventArgs e)
+    {
+        if (_closeAfterStop) return;
+
+        if (_isRunning || _isStopping || _workerTask is not null)
+        {
+            e.Cancel = true;
+            if (!_isStopping)
+            {
+                BeginInvoke(async () =>
+                {
+                    await StopCaptureAsync();
+                    _closeAfterStop = true;
+                    Close();
+                });
+            }
+        }
     }
 
     private ModelOption SelectedModel => _cboModel.SelectedIndex switch
@@ -230,10 +251,12 @@ public partial class MainForm : Form
 
     private async Task ToggleAsync()
     {
+        if (_isStopping) return;
+
         if (_isRunning)
         {
             AppLogger.Info("UI", "Parada solicitada pelo usuário.");
-            StopCapture();
+            await StopCaptureAsync();
             SetStatus("Parado.");
             return;
         }
@@ -288,13 +311,13 @@ public partial class MainForm : Form
         }
         catch (OperationCanceledException)
         {
-            StopCapture();
+            await StopCaptureAsync();
             SetStatus("Cancelado.");
         }
         catch (Exception ex)
         {
             AppLogger.Error("UI", "Erro ao iniciar captura/transcrição.", ex);
-            StopCapture();
+            await StopCaptureAsync();
             MessageBox.Show(
                 this,
                 $"{ex.Message}\n\nDetalhes salvos em:\n{AppLogger.CurrentLogFile}",
@@ -307,6 +330,7 @@ public partial class MainForm : Form
 
     private async Task RunTranscriptionLoopAsync(AudioChunker chunker, TranscriptionService transcriber, CancellationToken ct)
     {
+        AppLogger.Info("Worker", "Loop de transcrição iniciado.");
         try
         {
             await foreach (var samples in chunker.Reader.ReadAllAsync(ct))
@@ -325,12 +349,19 @@ public partial class MainForm : Form
                 });
             }
         }
-        catch (OperationCanceledException) { }
+        catch (OperationCanceledException)
+        {
+            AppLogger.Info("Worker", "Loop de transcrição cancelado.");
+        }
         catch (Exception ex)
         {
             AppLogger.Error("Worker", "Erro no loop de transcrição.", ex);
             if (!IsDisposed && IsHandleCreated)
                 BeginInvoke(() => _lblStatus.Text = $"Erro na transcrição (veja Logs): {ex.Message}");
+        }
+        finally
+        {
+            AppLogger.Info("Worker", "Loop de transcrição encerrado.");
         }
     }
 
@@ -354,30 +385,55 @@ public partial class MainForm : Form
         _rtbCaptions.ScrollToCaret();
     }
 
-    private void StopCapture()
+    private async Task StopCaptureAsync()
     {
+        if (_isStopping) return;
+        _isStopping = true;
         _isRunning = false;
-        _cts?.Cancel();
 
-        _chunker?.Dispose();
-        _chunker = null;
-
-        try { _workerTask?.Wait(500); } catch { /* ignore */ }
-        _workerTask = null;
-
-        _transcriber?.Dispose();
-        _transcriber = null;
-
-        _cts?.Dispose();
-        _cts = null;
-
-        if (!IsDisposed && IsHandleCreated)
+        try
         {
-            _vuMeter.Value = 0;
-            _btnToggle.Text = "Iniciar";
-            _btnToggle.BackColor = Color.FromArgb(34, 139, 87);
-            _btnToggle.Enabled = true;
-            SetControlsEnabled(true);
+            if (!IsDisposed && IsHandleCreated)
+            {
+                _btnToggle.Enabled = false;
+                _btnToggle.Text = "Parando...";
+                SetStatus("Aguardando transcrição em andamento finalizar...");
+            }
+
+            _cts?.Cancel();
+
+            _chunker?.Dispose();
+            _chunker = null;
+
+            // Aguarda o worker terminar ANTES de liberar a memória nativa do Whisper!
+            if (_workerTask is not null)
+            {
+                try { await _workerTask; } catch { /* já logado no worker */ }
+                _workerTask = null;
+            }
+
+            if (_transcriber is not null)
+            {
+                var transcriberToDispose = _transcriber;
+                _transcriber = null;
+                await Task.Run(transcriberToDispose.Dispose);
+            }
+
+            _cts?.Dispose();
+            _cts = null;
+        }
+        finally
+        {
+            _isStopping = false;
+
+            if (!IsDisposed && IsHandleCreated)
+            {
+                _vuMeter.Value = 0;
+                _btnToggle.Text = "Iniciar";
+                _btnToggle.BackColor = Color.FromArgb(34, 139, 87);
+                _btnToggle.Enabled = true;
+                SetControlsEnabled(true);
+            }
         }
     }
 
