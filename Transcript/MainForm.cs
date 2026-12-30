@@ -4,16 +4,19 @@ namespace Transcript;
 
 public partial class MainForm : Form
 {
-    private readonly ComboBox _cboModel = new() { DropDownStyle = ComboBoxStyle.DropDownList, Width = 175 };
-    private readonly ComboBox _cboLang = new() { DropDownStyle = ComboBoxStyle.DropDownList, Width = 120 };
+    private readonly AppSettings _settings;
+    private bool _loadingUi = true;
+
+    private readonly ComboBox _cboLang = new() { DropDownStyle = ComboBoxStyle.DropDownList, Width = 140 };
     private readonly TextBox _txtPrompt = new() { PlaceholderText = "Termos da vaga (ex: .NET, C#, SQL, AWS, Docker)" };
     private readonly Button _btnToggle = new() { Text = "Iniciar", Width = 85, Height = 30 };
     private readonly Button _btnClear = new() { Text = "Limpar", Width = 70, Height = 30 };
     private readonly Button _btnSave = new() { Text = "Salvar TXT", Width = 85, Height = 30 };
+    private readonly Button _btnSettings = new() { Text = "Configurações", Width = 104, Height = 24, Dock = DockStyle.Right };
     private readonly Button _btnDiag = new() { Text = "Diagnóstico", Width = 92, Height = 24, Dock = DockStyle.Right };
     private readonly Button _btnLogs = new() { Text = "Logs", Width = 62, Height = 24, Dock = DockStyle.Right };
-    private readonly CheckBox _chkTopMost = new() { Text = "Sempre no topo", Checked = true, AutoSize = true, ForeColor = Color.Gainsboro };
-    private readonly TrackBar _trkOpacity = new() { Minimum = 60, Maximum = 100, Value = 95, Width = 80, TickStyle = TickStyle.None };
+    private readonly CheckBox _chkTopMost = new() { Text = "Sempre no topo", AutoSize = true, ForeColor = Color.Gainsboro };
+    private readonly TrackBar _trkOpacity = new() { Minimum = 60, Maximum = 100, Width = 85, TickStyle = TickStyle.None };
     private readonly ProgressBar _vuMeter = new() { Minimum = 0, Maximum = 100, Height = 6, Dock = DockStyle.Bottom };
     private readonly RichTextBox _rtbCaptions = new()
     {
@@ -30,6 +33,7 @@ public partial class MainForm : Form
         Dock = DockStyle.Fill,
         TextAlign = ContentAlignment.MiddleLeft,
         ForeColor = Color.FromArgb(165, 175, 190),
+        AutoEllipsis = true,
         Text = "Pronto."
     };
 
@@ -44,32 +48,31 @@ public partial class MainForm : Form
 
     public MainForm()
     {
+        _settings = AppSettings.Load();
+
         Text = "Legenda ao Vivo — 100% Local";
-        Width = 940;
+        Width = 920;
         Height = 330;
-        MinimumSize = new Size(700, 230);
+        MinimumSize = new Size(680, 230);
         StartPosition = FormStartPosition.CenterScreen;
-        TopMost = true;
-        Opacity = 0.95;
         BackColor = Color.FromArgb(30, 33, 40);
         ForeColor = Color.Gainsboro;
         Font = new Font("Segoe UI", 9.5f);
 
         BuildLayout();
+        ApplySettingsToUi();
         WireEvents();
+        _loadingUi = false;
     }
 
     private void BuildLayout()
     {
-        _cboModel.Items.AddRange(["small (recomendado)", "base (mais rápido)", "large-v3-turbo (Q5_0)"]);
-        _cboModel.SelectedIndex = 0;
-
-        _cboLang.Items.AddRange(["Auto (PT/EN)", "Português", "Inglês"]);
-        _cboLang.SelectedIndex = 0;
+        _cboLang.Items.AddRange(["Auto (PT/EN)", "Português (PT-BR)", "Inglês (EN)"]);
 
         StyleButton(_btnToggle, Color.FromArgb(34, 139, 87));
         StyleButton(_btnClear, Color.FromArgb(62, 68, 81));
         StyleButton(_btnSave, Color.FromArgb(62, 68, 81));
+        StyleButton(_btnSettings, Color.FromArgb(52, 58, 70));
         StyleButton(_btnDiag, Color.FromArgb(52, 58, 70));
         StyleButton(_btnLogs, Color.FromArgb(52, 58, 70));
 
@@ -86,12 +89,11 @@ public partial class MainForm : Form
             WrapContents = false
         };
         topPanel.Controls.Add(_btnToggle);
-        topPanel.Controls.Add(_cboModel);
         topPanel.Controls.Add(_cboLang);
         topPanel.Controls.Add(_btnClear);
         topPanel.Controls.Add(_btnSave);
         topPanel.Controls.Add(_chkTopMost);
-        topPanel.Controls.Add(new Label { Text = "Opacidade:", AutoSize = true, Padding = new Padding(8, 6, 0, 0), ForeColor = Color.Gainsboro });
+        topPanel.Controls.Add(new Label { Text = "Opacidade:", AutoSize = true, Padding = new Padding(10, 6, 0, 0), ForeColor = Color.Gainsboro });
         topPanel.Controls.Add(_trkOpacity);
 
         var promptPanel = new Panel
@@ -115,14 +117,15 @@ public partial class MainForm : Form
         var statusRightButtons = new Panel
         {
             Dock = DockStyle.Right,
-            Width = 162,
-            Padding = new Padding(0, 3, 0, 3),
+            Width = 272,
+            Padding = new Padding(6, 3, 0, 3),
             BackColor = Color.FromArgb(26, 29, 35)
         };
-        var spacer = new Panel { Dock = DockStyle.Right, Width = 6 };
         statusRightButtons.Controls.Add(_btnLogs);
-        statusRightButtons.Controls.Add(spacer);
+        statusRightButtons.Controls.Add(new Panel { Dock = DockStyle.Right, Width = 6 });
         statusRightButtons.Controls.Add(_btnDiag);
+        statusRightButtons.Controls.Add(new Panel { Dock = DockStyle.Right, Width = 6 });
+        statusRightButtons.Controls.Add(_btnSettings);
 
         var statusPanel = new Panel
         {
@@ -139,6 +142,22 @@ public partial class MainForm : Form
         Controls.Add(promptPanel);
         Controls.Add(topPanel);
         Controls.Add(statusPanel);
+    }
+
+    private void ApplySettingsToUi()
+    {
+        TopMost = _settings.TopMost;
+        _chkTopMost.Checked = _settings.TopMost;
+        _trkOpacity.Value = Math.Clamp(_settings.OpacityPercent, 60, 100);
+        Opacity = _trkOpacity.Value / 100.0;
+        _txtPrompt.Text = _settings.VocabularyPrompt;
+
+        _cboLang.SelectedIndex = _settings.LastLanguageMode switch
+        {
+            LanguageMode.Portuguese => 1,
+            LanguageMode.English => 2,
+            _ => 0
+        };
     }
 
     private static void StyleButton(Button btn, Color back)
@@ -162,16 +181,46 @@ public partial class MainForm : Form
             AppLogger.Info("UI", "Histórico de legendas limpo pelo usuário.");
         };
         _btnSave.Click += (_, _) => SaveHistory();
+        _btnSettings.Click += (_, _) => OpenSettings();
         _btnDiag.Click += (_, _) => ShowDiagnosticsDialog();
         _btnLogs.Click += (_, _) => OpenLogs();
-        _chkTopMost.CheckedChanged += (_, _) => TopMost = _chkTopMost.Checked;
-        _trkOpacity.Scroll += (_, _) => Opacity = _trkOpacity.Value / 100.0;
+
+        _cboLang.SelectedIndexChanged += (_, _) =>
+        {
+            if (_loadingUi) return;
+            _settings.LastLanguageMode = SelectedLanguage;
+            _settings.Save();
+            ShowSelectedModelStatus();
+        };
+        _chkTopMost.CheckedChanged += (_, _) =>
+        {
+            TopMost = _chkTopMost.Checked;
+            if (!_loadingUi)
+            {
+                _settings.TopMost = _chkTopMost.Checked;
+                _settings.Save();
+            }
+        };
+        _trkOpacity.Scroll += (_, _) =>
+        {
+            Opacity = _trkOpacity.Value / 100.0;
+            if (!_loadingUi)
+                _settings.OpacityPercent = _trkOpacity.Value;
+        };
+        _txtPrompt.TextChanged += (_, _) =>
+        {
+            if (!_loadingUi)
+                _settings.VocabularyPrompt = _txtPrompt.Text;
+        };
+
         FormClosing += OnFormClosing;
     }
 
     private void OnFormClosing(object? sender, FormClosingEventArgs e)
     {
         if (_closeAfterStop) return;
+
+        _settings.Save();
 
         if (_isRunning || _isStopping || _workerTask is not null)
         {
@@ -188,13 +237,6 @@ public partial class MainForm : Form
         }
     }
 
-    private ModelOption SelectedModel => _cboModel.SelectedIndex switch
-    {
-        1 => ModelOption.Base,
-        2 => ModelOption.LargeV3TurboQ5,
-        _ => ModelOption.Small
-    };
-
     private LanguageMode SelectedLanguage => _cboLang.SelectedIndex switch
     {
         1 => LanguageMode.Portuguese,
@@ -204,14 +246,31 @@ public partial class MainForm : Form
 
     private void RunStartupCheck()
     {
-        var report = EnvironmentChecker.RunChecks(SelectedModel, checkNetworkIfModelMissing: false);
+        var report = EnvironmentChecker.RunChecks(SelectedLanguage, _settings);
 
         if (report.HasErrors)
-            SetStatus("Atenção: há erros no ambiente. Clique em Diagnóstico.");
+            SetStatus("Há pendências no ambiente. Abra Configurações ou Diagnóstico.");
         else if (report.HasWarnings)
-            SetStatus("Pronto (com avisos). Clique em Diagnóstico para ver detalhes.");
+            SetStatus("Pronto (com avisos). Clique em Diagnóstico para detalhes.");
         else
-            SetStatus("Ambiente OK! Clique em Iniciar.");
+            ShowSelectedModelStatus();
+    }
+
+    private void ShowSelectedModelStatus()
+    {
+        string? file = _settings.GetModelFile(SelectedLanguage);
+        SetStatus(string.IsNullOrWhiteSpace(file)
+            ? "Nenhum modelo configurado para este idioma. Clique em Configurações."
+            : $"Pronto | Modelo: {file} | Threads: {_settings.GetEffectiveThreads()} | Corte: {_settings.MaxChunkSeconds:F1}s");
+    }
+
+    private void OpenSettings()
+    {
+        using var dlg = new SettingsForm(_settings);
+        if (dlg.ShowDialog(this) == DialogResult.OK)
+        {
+            RunStartupCheck();
+        }
     }
 
     private void ShowDiagnosticsDialog()
@@ -219,7 +278,7 @@ public partial class MainForm : Form
         Cursor = Cursors.WaitCursor;
         try
         {
-            var report = EnvironmentChecker.RunChecks(SelectedModel, checkNetworkIfModelMissing: true);
+            var report = EnvironmentChecker.RunChecks(SelectedLanguage, _settings);
             var icon = report.HasErrors ? MessageBoxIcon.Error
                 : report.HasWarnings ? MessageBoxIcon.Warning
                 : MessageBoxIcon.Information;
@@ -257,15 +316,19 @@ public partial class MainForm : Form
         {
             AppLogger.Info("UI", "Parada solicitada pelo usuário.");
             await StopCaptureAsync();
-            SetStatus("Parado.");
+            ShowSelectedModelStatus();
             return;
         }
 
-        var modelOption = SelectedModel;
         var langMode = SelectedLanguage;
+        string? modelFile = _settings.GetModelFile(langMode);
         string prompt = _txtPrompt.Text;
 
-        var preflight = EnvironmentChecker.RunChecks(modelOption, checkNetworkIfModelMissing: false);
+        _settings.VocabularyPrompt = prompt;
+        _settings.LastLanguageMode = langMode;
+        _settings.Save();
+
+        var preflight = EnvironmentChecker.RunChecks(langMode, _settings);
         if (preflight.HasErrors)
         {
             MessageBox.Show(
@@ -274,7 +337,7 @@ public partial class MainForm : Form
                 "Verificação de recursos",
                 MessageBoxButtons.OK,
                 MessageBoxIcon.Error);
-            SetStatus("Falha na verificação de recursos. Clique em Diagnóstico.");
+            SetStatus("Falha na verificação de recursos. Abra Configurações ou Diagnóstico.");
             return;
         }
 
@@ -287,10 +350,16 @@ public partial class MainForm : Form
             var progress = new Progress<string>(SetStatus);
 
             _transcriber = await Task.Run(
-                () => TranscriptionService.CreateAsync(modelOption, langMode, prompt, progress, _cts.Token),
+                () => TranscriptionService.CreateAsync(
+                    langMode,
+                    modelFile!,
+                    _settings.GetEffectiveThreads(),
+                    prompt,
+                    progress,
+                    _cts.Token),
                 _cts.Token);
 
-            _chunker = new AudioChunker();
+            _chunker = new AudioChunker(maxChunkSeconds: _settings.MaxChunkSeconds);
             _chunker.LevelChanged += level =>
             {
                 if (!IsDisposed && IsHandleCreated)
@@ -305,7 +374,7 @@ public partial class MainForm : Form
             _btnToggle.Text = "Parar";
             _btnToggle.BackColor = Color.FromArgb(185, 58, 58);
             _btnToggle.Enabled = true;
-            SetStatus("Ouvindo o áudio do computador...");
+            SetStatus($"Ouvindo ({modelFile})...");
 
             _workerTask = Task.Run(() => RunTranscriptionLoopAsync(_chunker, _transcriber, _cts.Token));
         }
@@ -345,7 +414,7 @@ public partial class MainForm : Form
                 BeginInvoke(() =>
                 {
                     AppendCaption(result.Language, result.Text);
-                    _lblStatus.Text = $"{result.Language} | {result.AudioSeconds:F1}s de áudio → {result.ElapsedMs}ms na CPU (RTF {rtf:F2}x)";
+                    _lblStatus.Text = $"{result.Language} | {result.AudioSeconds:F1}s → {result.ElapsedMs}ms (RTF {rtf:F2}x)";
                 });
             }
         }
@@ -405,10 +474,9 @@ public partial class MainForm : Form
             _chunker?.Dispose();
             _chunker = null;
 
-            // Aguarda o worker terminar ANTES de liberar a memória nativa do Whisper!
             if (_workerTask is not null)
             {
-                try { await _workerTask; } catch { /* já logado no worker */ }
+                try { await _workerTask; } catch { /* já logado */ }
                 _workerTask = null;
             }
 
@@ -439,9 +507,9 @@ public partial class MainForm : Form
 
     private void SetControlsEnabled(bool enabled)
     {
-        _cboModel.Enabled = enabled;
         _cboLang.Enabled = enabled;
         _txtPrompt.Enabled = enabled;
+        _btnSettings.Enabled = enabled;
     }
 
     private void SetStatus(string text)
