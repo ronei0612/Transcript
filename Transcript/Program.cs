@@ -36,3 +36,4 @@ internal static class Program
         AppLogger.Info("Shutdown", "Aplicativo encerrado.");
     }
 }
+//https://huggingface.co/ggerganov/whisper.cpp/tree/main
