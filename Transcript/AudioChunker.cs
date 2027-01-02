@@ -4,7 +4,6 @@ using System.Runtime.InteropServices;
 using System.Threading.Channels;
 
 namespace Transcript;
-
 public sealed class AudioChunker : IDisposable
 {
     public const int TargetSampleRate = 16000;
@@ -13,6 +12,7 @@ public sealed class AudioChunker : IDisposable
     private readonly TimeSpan _silenceToFlush;
     private readonly int _maxSamples;
     private readonly int _minSamples;
+    private readonly int _minManualSamples;
     private readonly int _preRollSamples;
 
     private readonly object _lock = new();
@@ -44,6 +44,7 @@ public sealed class AudioChunker : IDisposable
         _silenceToFlush = TimeSpan.FromSeconds(silenceSeconds);
         _maxSamples = (int)(TargetSampleRate * maxChunkSeconds);
         _minSamples = (int)(TargetSampleRate * minChunkSeconds);
+        _minManualSamples = (int)(TargetSampleRate * 0.25);
         _preRollSamples = (int)(TargetSampleRate * 0.30);
     }
 
@@ -91,6 +92,31 @@ public sealed class AudioChunker : IDisposable
         _capture.StartRecording();
 
         _silenceTimer = new System.Threading.Timer(CheckSilenceFlush, null, 100, 100);
+    }
+
+    /// <summary>
+    /// Envia imediatamente o áudio acumulado para transcrição, sem esperar pausa ou limite máximo.
+    /// </summary>
+    public bool FlushNow()
+    {
+        float[]? toEmit = null;
+
+        lock (_lock)
+        {
+            if (_utterance.Count >= _minManualSamples)
+            {
+                toEmit = _utterance.ToArray();
+                _utterance.Clear();
+                _preRoll.Clear();
+                _inSpeech = false;
+                AppLogger.Info("Audio", $"Bloco enviado (manual): {toEmit.Length / (double)TargetSampleRate:F2}s");
+            }
+        }
+
+        if (toEmit is null)
+            return false;
+
+        return _channel?.Writer.TryWrite(toEmit) ?? false;
     }
 
     private void OnRecordingStopped(object? sender, StoppedEventArgs e)

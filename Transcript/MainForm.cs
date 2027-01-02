@@ -4,20 +4,63 @@ namespace Transcript;
 
 public partial class MainForm : Form
 {
+    private static readonly Color StatusNormalColor = Color.FromArgb(165, 175, 190);
+    private static readonly Color StatusThinkingColor = Color.FromArgb(245, 200, 95);
+
     private readonly AppSettings _settings;
     private bool _loadingUi = true;
+    private volatile bool _isProcessing;
 
-    private readonly ComboBox _cboLang = new() { DropDownStyle = ComboBoxStyle.DropDownList, Width = 140 };
-    private readonly TextBox _txtPrompt = new() { PlaceholderText = "Termos da vaga (ex: .NET, C#, SQL, AWS, Docker)" };
-    private readonly Button _btnToggle = new() { Text = "Iniciar", Width = 85, Height = 30 };
-    private readonly Button _btnClear = new() { Text = "Limpar", Width = 70, Height = 30 };
-    private readonly Button _btnSave = new() { Text = "Salvar TXT", Width = 85, Height = 30 };
-    private readonly Button _btnSettings = new() { Text = "Configurações", Width = 104, Height = 24, Dock = DockStyle.Right };
-    private readonly Button _btnDiag = new() { Text = "Diagnóstico", Width = 92, Height = 24, Dock = DockStyle.Right };
-    private readonly Button _btnLogs = new() { Text = "Logs", Width = 62, Height = 24, Dock = DockStyle.Right };
-    private readonly CheckBox _chkTopMost = new() { Text = "Sempre no topo", AutoSize = true, ForeColor = Color.Gainsboro };
-    private readonly TrackBar _trkOpacity = new() { Minimum = 60, Maximum = 100, Width = 85, TickStyle = TickStyle.None };
-    private readonly ProgressBar _vuMeter = new() { Minimum = 0, Maximum = 100, Height = 6, Dock = DockStyle.Bottom };
+    private readonly ComboBox _cboLang = new()
+    {
+        DropDownStyle = ComboBoxStyle.DropDownList,
+        FlatStyle = FlatStyle.Flat,
+        DrawMode = DrawMode.OwnerDrawFixed,
+        BackColor = Color.FromArgb(40, 44, 52),
+        ForeColor = Color.WhiteSmoke,
+        Width = 155,
+        Margin = new Padding(0, 1, 6, 0)
+    };
+    private readonly TextBox _txtPrompt = new()
+    {
+        PlaceholderText = "Ex: .NET, C#, SQL, AWS, Docker",
+        BackColor = Color.FromArgb(40, 44, 52),
+        ForeColor = Color.WhiteSmoke,
+        BorderStyle = BorderStyle.FixedSingle,
+        Dock = DockStyle.Fill
+    };
+    private readonly Button _btnToggle = CreateAutoButton("Iniciar", Color.FromArgb(34, 139, 87), new Padding(12, 3, 12, 3));
+    private readonly Button _btnForce = CreateAutoButton("Transcrever agora", Color.FromArgb(48, 108, 175), new Padding(10, 3, 10, 3));
+    private readonly Button _btnClear = CreateAutoButton("Limpar", Color.FromArgb(62, 68, 81), new Padding(10, 3, 10, 3));
+    private readonly Button _btnSave = CreateAutoButton("Salvar TXT", Color.FromArgb(62, 68, 81), new Padding(10, 3, 10, 3));
+    private readonly Button _btnSettings = CreateAutoButton("Configurações", Color.FromArgb(52, 58, 70), new Padding(8, 2, 8, 2));
+    private readonly Button _btnDiag = CreateAutoButton("Diagnóstico", Color.FromArgb(52, 58, 70), new Padding(8, 2, 8, 2));
+    private readonly Button _btnLogs = CreateAutoButton("Logs", Color.FromArgb(52, 58, 70), new Padding(8, 2, 8, 2));
+    private readonly CheckBox _chkTopMost = new()
+    {
+        Text = "Sempre no topo",
+        AutoSize = true,
+        ForeColor = Color.Gainsboro,
+        Margin = new Padding(4, 6, 8, 0)
+    };
+    private readonly TrackBar _trkOpacity = new()
+    {
+        Minimum = 60,
+        Maximum = 100,
+        Width = 90,
+        Height = 26,
+        AutoSize = false,
+        TickStyle = TickStyle.None,
+        Margin = new Padding(2, 3, 0, 0)
+    };
+    private readonly ProgressBar _vuMeter = new()
+    {
+        Minimum = 0,
+        Maximum = 100,
+        Height = 6,
+        Dock = DockStyle.Fill,
+        Margin = new Padding(0, 5, 0, 0)
+    };
     private readonly RichTextBox _rtbCaptions = new()
     {
         Dock = DockStyle.Fill,
@@ -32,8 +75,9 @@ public partial class MainForm : Form
     {
         Dock = DockStyle.Fill,
         TextAlign = ContentAlignment.MiddleLeft,
-        ForeColor = Color.FromArgb(165, 175, 190),
+        ForeColor = StatusNormalColor,
         AutoEllipsis = true,
+        Margin = new Padding(0, 0, 8, 0),
         Text = "Pronto."
     };
 
@@ -50,10 +94,11 @@ public partial class MainForm : Form
     {
         _settings = AppSettings.Load();
 
+        AutoScaleMode = AutoScaleMode.Dpi;
         Text = "Legenda ao Vivo — 100% Local";
-        Width = 920;
-        Height = 330;
-        MinimumSize = new Size(680, 230);
+        Width = 980;
+        Height = 350;
+        MinimumSize = new Size(760, 250);
         StartPosition = FormStartPosition.CenterScreen;
         BackColor = Color.FromArgb(30, 33, 40);
         ForeColor = Color.Gainsboro;
@@ -65,46 +110,82 @@ public partial class MainForm : Form
         _loadingUi = false;
     }
 
+    private static Button CreateAutoButton(string text, Color back, Padding padding)
+    {
+        var btn = new Button
+        {
+            Text = text,
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            Padding = padding,
+            FlatStyle = FlatStyle.Flat,
+            BackColor = back,
+            ForeColor = Color.White,
+            Cursor = Cursors.Hand,
+            UseVisualStyleBackColor = false,
+            Margin = new Padding(0, 0, 6, 0)
+        };
+        btn.FlatAppearance.BorderSize = 0;
+        return btn;
+    }
+
     private void BuildLayout()
     {
         _cboLang.Items.AddRange(["Auto (PT/EN)", "Português (PT-BR)", "Inglês (EN)"]);
+        _cboLang.ItemHeight = Font.Height + 6;
+        _cboLang.DrawItem += DrawDarkComboItem;
 
-        StyleButton(_btnToggle, Color.FromArgb(34, 139, 87));
-        StyleButton(_btnClear, Color.FromArgb(62, 68, 81));
-        StyleButton(_btnSave, Color.FromArgb(62, 68, 81));
-        StyleButton(_btnSettings, Color.FromArgb(52, 58, 70));
-        StyleButton(_btnDiag, Color.FromArgb(52, 58, 70));
-        StyleButton(_btnLogs, Color.FromArgb(52, 58, 70));
-
-        _txtPrompt.BackColor = Color.FromArgb(40, 44, 52);
-        _txtPrompt.ForeColor = Color.WhiteSmoke;
-        _txtPrompt.BorderStyle = BorderStyle.FixedSingle;
+        _btnForce.Enabled = false;
+        _btnForce.BackColor = Color.FromArgb(46, 56, 70);
+        _btnSettings.Margin = new Padding(0, 0, 6, 0);
+        _btnDiag.Margin = new Padding(0, 0, 6, 0);
+        _btnLogs.Margin = new Padding(0);
 
         var topPanel = new FlowLayoutPanel
         {
             Dock = DockStyle.Top,
-            Height = 44,
-            Padding = new Padding(8, 7, 8, 4),
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            Padding = new Padding(8, 8, 8, 6),
             BackColor = Color.FromArgb(30, 33, 40),
-            WrapContents = false
+            WrapContents = true
         };
         topPanel.Controls.Add(_btnToggle);
+        topPanel.Controls.Add(_btnForce);
         topPanel.Controls.Add(_cboLang);
         topPanel.Controls.Add(_btnClear);
         topPanel.Controls.Add(_btnSave);
         topPanel.Controls.Add(_chkTopMost);
-        topPanel.Controls.Add(new Label { Text = "Opacidade:", AutoSize = true, Padding = new Padding(10, 6, 0, 0), ForeColor = Color.Gainsboro });
+        topPanel.Controls.Add(new Label
+        {
+            Text = "Opacidade:",
+            AutoSize = true,
+            Margin = new Padding(2, 6, 2, 0),
+            ForeColor = Color.Gainsboro
+        });
         topPanel.Controls.Add(_trkOpacity);
 
-        var promptPanel = new Panel
+        var promptPanel = new TableLayoutPanel
         {
             Dock = DockStyle.Top,
-            Height = 32,
-            Padding = new Padding(10, 2, 10, 6),
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            ColumnCount = 2,
+            RowCount = 1,
+            Padding = new Padding(10, 0, 10, 8),
             BackColor = Color.FromArgb(30, 33, 40)
         };
-        _txtPrompt.Dock = DockStyle.Fill;
-        promptPanel.Controls.Add(_txtPrompt);
+        promptPanel.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+        promptPanel.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        promptPanel.Controls.Add(new Label
+        {
+            Text = "Prompt:",
+            AutoSize = true,
+            Anchor = AnchorStyles.Left,
+            Margin = new Padding(0, 4, 8, 0),
+            ForeColor = Color.FromArgb(180, 190, 205)
+        }, 0, 0);
+        promptPanel.Controls.Add(_txtPrompt, 1, 0);
 
         var captionContainer = new Panel
         {
@@ -114,34 +195,66 @@ public partial class MainForm : Form
         };
         captionContainer.Controls.Add(_rtbCaptions);
 
-        var statusRightButtons = new Panel
+        var statusRightButtons = new FlowLayoutPanel
         {
-            Dock = DockStyle.Right,
-            Width = 272,
-            Padding = new Padding(6, 3, 0, 3),
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            WrapContents = false,
+            FlowDirection = FlowDirection.LeftToRight,
+            Anchor = AnchorStyles.Right,
+            Margin = new Padding(0),
             BackColor = Color.FromArgb(26, 29, 35)
         };
-        statusRightButtons.Controls.Add(_btnLogs);
-        statusRightButtons.Controls.Add(new Panel { Dock = DockStyle.Right, Width = 6 });
-        statusRightButtons.Controls.Add(_btnDiag);
-        statusRightButtons.Controls.Add(new Panel { Dock = DockStyle.Right, Width = 6 });
         statusRightButtons.Controls.Add(_btnSettings);
+        statusRightButtons.Controls.Add(_btnDiag);
+        statusRightButtons.Controls.Add(_btnLogs);
 
-        var statusPanel = new Panel
+        var statusPanel = new TableLayoutPanel
         {
             Dock = DockStyle.Bottom,
-            Height = 36,
-            Padding = new Padding(10, 0, 10, 2),
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            ColumnCount = 2,
+            RowCount = 2,
+            Padding = new Padding(10, 6, 10, 4),
             BackColor = Color.FromArgb(26, 29, 35)
         };
-        statusPanel.Controls.Add(_lblStatus);
-        statusPanel.Controls.Add(statusRightButtons);
-        statusPanel.Controls.Add(_vuMeter);
+        statusPanel.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        statusPanel.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+        statusPanel.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        statusPanel.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+
+        statusPanel.Controls.Add(_lblStatus, 0, 0);
+        statusPanel.Controls.Add(statusRightButtons, 1, 0);
+        statusPanel.Controls.Add(_vuMeter, 0, 1);
+        statusPanel.SetColumnSpan(_vuMeter, 2);
 
         Controls.Add(captionContainer);
         Controls.Add(promptPanel);
         Controls.Add(topPanel);
         Controls.Add(statusPanel);
+    }
+
+    private static void DrawDarkComboItem(object? sender, DrawItemEventArgs e)
+    {
+        if (sender is not ComboBox combo || e.Index < 0) return;
+
+        bool selected = (e.State & DrawItemState.Selected) == DrawItemState.Selected;
+        Color bgColor = selected ? Color.FromArgb(62, 68, 81) : Color.FromArgb(40, 44, 52);
+
+        using var bg = new SolidBrush(bgColor);
+        e.Graphics.FillRectangle(bg, e.Bounds);
+
+        string text = combo.Items[e.Index]?.ToString() ?? string.Empty;
+        TextRenderer.DrawText(
+            e.Graphics,
+            text,
+            combo.Font,
+            Rectangle.Inflate(e.Bounds, -4, 0),
+            Color.WhiteSmoke,
+            TextFormatFlags.VerticalCenter | TextFormatFlags.Left | TextFormatFlags.EndEllipsis);
+
+        e.DrawFocusRectangle();
     }
 
     private void ApplySettingsToUi()
@@ -160,20 +273,11 @@ public partial class MainForm : Form
         };
     }
 
-    private static void StyleButton(Button btn, Color back)
-    {
-        btn.FlatStyle = FlatStyle.Flat;
-        btn.FlatAppearance.BorderSize = 0;
-        btn.BackColor = back;
-        btn.ForeColor = Color.White;
-        btn.Cursor = Cursors.Hand;
-        btn.Margin = new Padding(0, 0, 6, 0);
-    }
-
     private void WireEvents()
     {
         Shown += (_, _) => RunStartupCheck();
         _btnToggle.Click += async (_, _) => await ToggleAsync();
+        _btnForce.Click += (_, _) => ForceTranscribeNow();
         _btnClear.Click += (_, _) =>
         {
             _rtbCaptions.Clear();
@@ -214,6 +318,24 @@ public partial class MainForm : Form
         };
 
         FormClosing += OnFormClosing;
+    }
+
+    private void ForceTranscribeNow()
+    {
+        if (!_isRunning || _chunker is null) return;
+
+        bool sent = _chunker.FlushNow();
+        if (sent)
+        {
+            string msg = _isProcessing
+                ? "⏳ Pensando... (trecho atual enviado para a fila)"
+                : "⏳ Pensando... (transcrição solicitada manualmente)";
+            SetStatus(msg, StatusThinkingColor);
+        }
+        else if (!_isProcessing)
+        {
+            SetStatus("Nada acumulado ainda — ouvindo...", StatusNormalColor);
+        }
     }
 
     private void OnFormClosing(object? sender, FormClosingEventArgs e)
@@ -347,7 +469,7 @@ public partial class MainForm : Form
 
         try
         {
-            var progress = new Progress<string>(SetStatus);
+            var progress = new Progress<string>(msg => SetStatus(msg));
 
             _transcriber = await Task.Run(
                 () => TranscriptionService.CreateAsync(
@@ -374,6 +496,8 @@ public partial class MainForm : Form
             _btnToggle.Text = "Parar";
             _btnToggle.BackColor = Color.FromArgb(185, 58, 58);
             _btnToggle.Enabled = true;
+            _btnForce.Enabled = true;
+            _btnForce.BackColor = Color.FromArgb(48, 108, 175);
             SetStatus($"Ouvindo ({modelFile})...");
 
             _workerTask = Task.Run(() => RunTranscriptionLoopAsync(_chunker, _transcriber, _cts.Token));
@@ -404,18 +528,42 @@ public partial class MainForm : Form
         {
             await foreach (var samples in chunker.Reader.ReadAllAsync(ct))
             {
-                var result = await transcriber.TranscribeAsync(samples, ct);
-                if (result is null || IsDisposed) continue;
+                double audioSec = samples.Length / (double)AudioChunker.TargetSampleRate;
+                _isProcessing = true;
+                SetStatus($"⏳ Pensando... ({audioSec:F1}s de áudio)", StatusThinkingColor);
+
+                TranscriptionResult? result;
+                try
+                {
+                    result = await transcriber.TranscribeAsync(samples, ct);
+                }
+                finally
+                {
+                    _isProcessing = false;
+                }
+
+                if (IsDisposed) continue;
+
+                if (result is null)
+                {
+                    SetStatus($"Ouvindo... (sem fala detectada em {audioSec:F1}s)", StatusNormalColor);
+                    continue;
+                }
 
                 double rtf = result.ElapsedMs / (result.AudioSeconds * 1000.0);
                 string line = $"[{DateTime.Now:HH:mm:ss} | {result.Language}] {result.Text}";
                 _history.AppendLine(line);
 
-                BeginInvoke(() =>
+                try
                 {
-                    AppendCaption(result.Language, result.Text);
-                    _lblStatus.Text = $"{result.Language} | {result.AudioSeconds:F1}s → {result.ElapsedMs}ms (RTF {rtf:F2}x)";
-                });
+                    BeginInvoke(() =>
+                    {
+                        AppendCaption(result.Language, result.Text);
+                        _lblStatus.ForeColor = StatusNormalColor;
+                        _lblStatus.Text = $"{result.Language} | {result.AudioSeconds:F1}s → {result.ElapsedMs}ms (RTF {rtf:F2}x)";
+                    });
+                }
+                catch { /* janela fechando */ }
             }
         }
         catch (OperationCanceledException)
@@ -425,11 +573,11 @@ public partial class MainForm : Form
         catch (Exception ex)
         {
             AppLogger.Error("Worker", "Erro no loop de transcrição.", ex);
-            if (!IsDisposed && IsHandleCreated)
-                BeginInvoke(() => _lblStatus.Text = $"Erro na transcrição (veja Logs): {ex.Message}");
+            SetStatus($"Erro na transcrição (veja Logs): {ex.Message}");
         }
         finally
         {
+            _isProcessing = false;
             AppLogger.Info("Worker", "Loop de transcrição encerrado.");
         }
     }
@@ -466,7 +614,9 @@ public partial class MainForm : Form
             {
                 _btnToggle.Enabled = false;
                 _btnToggle.Text = "Parando...";
-                SetStatus("Aguardando transcrição em andamento finalizar...");
+                _btnForce.Enabled = false;
+                _btnForce.BackColor = Color.FromArgb(46, 56, 70);
+                SetStatus("Aguardando transcrição em andamento finalizar...", StatusThinkingColor);
             }
 
             _cts?.Cancel();
@@ -500,6 +650,8 @@ public partial class MainForm : Form
                 _btnToggle.Text = "Iniciar";
                 _btnToggle.BackColor = Color.FromArgb(34, 139, 87);
                 _btnToggle.Enabled = true;
+                _btnForce.Enabled = false;
+                _btnForce.BackColor = Color.FromArgb(46, 56, 70);
                 SetControlsEnabled(true);
             }
         }
@@ -512,10 +664,20 @@ public partial class MainForm : Form
         _btnSettings.Enabled = enabled;
     }
 
-    private void SetStatus(string text)
+    private void SetStatus(string text, Color? color = null)
     {
         if (!IsDisposed && IsHandleCreated)
-            BeginInvoke(() => _lblStatus.Text = text);
+        {
+            try
+            {
+                BeginInvoke(() =>
+                {
+                    _lblStatus.ForeColor = color ?? StatusNormalColor;
+                    _lblStatus.Text = text;
+                });
+            }
+            catch { /* janela fechando */ }
+        }
     }
 
     private void SaveHistory()
